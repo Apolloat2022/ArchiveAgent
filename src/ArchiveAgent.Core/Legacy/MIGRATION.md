@@ -9,6 +9,11 @@ logic, kept **set-based** (no row-by-row loop).
 2. UPDATE those rows' status to `Archived`
 Filter: older than cutoff, not already archived, not PII.
 
+## Difference from the proc
+The live `RecordArchiver` also skips records with `Category == Unknown` or `Status == NeedsReview`,
+because either may hold PII nobody has identified. It rolls back if the number of rows updated differs
+from the number copied. The code below is the direct translation, before those two changes.
+
 ## EF Core equivalent (set-based, transactional)
 
 ```csharp

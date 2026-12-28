@@ -42,7 +42,7 @@ public class RetentionRulesTests
     [Fact]
     public void VerifyArchive_Pii_IsBlocked()
     {
-        var ok = RetentionRules.VerifyArchive(Old(), DataCategory.PII, out var reason);
+        var ok = RetentionRules.VerifyArchive(Old(), DataCategory.PII, RetentionClass.OneYear, out var reason);
         Assert.False(ok);
         Assert.Contains("PII", reason);
     }
@@ -51,14 +51,55 @@ public class RetentionRulesTests
     public void VerifyArchive_UnderMinimumAge_IsBlocked()
     {
         var recent = new Record { CreatedUtc = DateTime.UtcNow.AddDays(-10) };
-        var ok = RetentionRules.VerifyArchive(recent, DataCategory.Operational, out _);
+        var ok = RetentionRules.VerifyArchive(recent, DataCategory.Operational, RetentionClass.Disposable, out _);
         Assert.False(ok);
     }
 
     [Fact]
     public void VerifyArchive_OldNonPii_Passes()
     {
-        var ok = RetentionRules.VerifyArchive(Old(), DataCategory.Operational, out _);
+        var ok = RetentionRules.VerifyArchive(Old(), DataCategory.Operational, RetentionClass.Disposable, out _);
         Assert.True(ok);
     }
+
+    [Fact]
+    public void Decide_UnknownRetention_ReturnsReview()
+    {
+        var action = RetentionRules.Decide(new Record(), DataCategory.Operational, RetentionClass.Unknown, confidence: 0.99);
+        Assert.Equal(AgentAction.Review, action);
+    }
+
+    [Theory]
+    [InlineData(RetentionClass.Disposable)]
+    [InlineData(RetentionClass.OneYear)]
+    public void VerifyArchive_ShortLivedFinancial_IsBlocked(RetentionClass retention)
+    {
+        var ok = RetentionRules.VerifyArchive(Old(), DataCategory.Financial, retention, out var reason);
+        Assert.False(ok);
+        Assert.Contains("SevenYear", reason);
+    }
+
+    [Theory]
+    [InlineData("reach me at jane.doe@example.com")]
+    [InlineData("SSN 123-45-6789 on file")]
+    [InlineData("call (555) 123-4567")]
+    [InlineData("call 555-123-4567")]
+    [InlineData("card 4111 1111 1111 1111")]
+    public void VerifyArchive_PiiMislabelledAsOperational_IsBlocked(string content)
+    {
+        var record = Old();
+        record.Content = content;
+        var ok = RetentionRules.VerifyArchive(record, DataCategory.Operational, RetentionClass.Disposable, out var reason);
+        Assert.False(ok);
+        Assert.Contains("possible PII", reason);
+        Assert.DoesNotContain(content, reason); // the reason is logged, so it must not repeat the PII
+    }
+
+    [Theory]
+    [InlineData("OEM part number AB1234, supersession data, no personal info.")]
+    [InlineData("System event log entry, routine operation, no user data.")]
+    [InlineData("order 4111 1111 1111 1112")] // card-shaped, fails the Luhn check
+    [InlineData("finished 2024-01-15 10:32:07, 1024 rows")]
+    public void PiiScreen_OrdinaryContent_IsNotFlagged(string content) =>
+        Assert.Null(PiiScreen.Find(content));
 }

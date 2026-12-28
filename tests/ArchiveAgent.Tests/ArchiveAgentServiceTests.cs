@@ -91,5 +91,84 @@ public class ArchiveAgentServiceTests
 
         Assert.Equal(0, summary.Archived);
         Assert.Equal(1, summary.Review); // low-confidence fallback routes to human review
+        Assert.Equal(30, summary.TokensUsed); // both attempts were billed
+    }
+
+    private static ArchiveAgentService Agent(TestDb t, IClaudeClient client) =>
+        new(t.Db, new ClassificationService(client, NullLogger<ClassificationService>.Instance), NullLogger<ArchiveAgentService>.Instance);
+
+    private static void AddOldRecords(TestDb t, int count)
+    {
+        for (var i = 1; i <= count; i++)
+            t.Db.Records.Add(new Record { ExternalId = $"R{i}", Type = "Log", CreatedUtc = DateTime.UtcNow.AddDays(-800) });
+        t.Db.SaveChanges();
+    }
+
+    [Fact]
+    public async Task VetoedArchive_RecordsTheRuleThatBlockedIt()
+    {
+        using var t = new TestDb();
+        t.Db.Records.Add(new Record { ExternalId = "F", Type = "Log", Content = "SSN 123-45-6789", CreatedUtc = DateTime.UtcNow.AddDays(-800) });
+        t.Db.SaveChanges();
+
+        var summary = await Agent(t, Disposable).RunAsync(); // model says Operational, confidently
+
+        Assert.Equal(1, summary.Review);
+        Assert.Empty(t.Db.ArchivedRecords);
+        Assert.Contains("possible PII", t.Db.ReviewItems.Single().Reason);
+        Assert.Contains("possible PII", t.Db.AuditLogs.Single().Detail);
+    }
+
+    [Fact]
+    public async Task ClassifierFailure_KeepsEarlierResults_AndLeavesRecordPending()
+    {
+        using var t = new TestDb();
+        AddOldRecords(t, 3);
+        var client = new ScriptedClaudeClient(call => call == 2 ? throw new HttpRequestException("boom") : Disposable);
+
+        var summary = await Agent(t, client).RunAsync();
+
+        Assert.Equal(2, summary.Archived);
+        Assert.Equal(1, summary.Failed);
+        Assert.Equal(2, summary.Processed);
+        Assert.Equal("R2", t.Db.Records.Single(r => r.Status == RecordStatus.Pending).ExternalId);
+        Assert.Equal(3, t.Db.AuditLogs.Count()); // every decision logged, the failure included
+    }
+
+    [Fact]
+    public async Task ClassifierOutage_StopsTheBatchEarly()
+    {
+        using var t = new TestDb();
+        AddOldRecords(t, 10);
+        var client = new ScriptedClaudeClient(_ => throw new HttpRequestException("down"));
+
+        var summary = await Agent(t, client).RunAsync();
+
+        Assert.Equal(ArchiveAgentService.MaxConsecutiveFailures, client.Calls);
+        Assert.Equal(ArchiveAgentService.MaxConsecutiveFailures, summary.Failed);
+        Assert.Equal(10, t.Db.Records.Count(r => r.Status == RecordStatus.Pending));
+    }
+
+    [Fact]
+    public async Task OverlappingRun_DoesNotArchiveTwice()
+    {
+        using var t = new TestDb();
+        AddOldRecords(t, 1);
+        var client = new ScriptedClaudeClient(_ =>
+        {
+            // Another run finishes this record while we are waiting on the model.
+            using var other = t.NewContext();
+            other.Records.Single().Status = RecordStatus.Classified;
+            other.SaveChanges();
+            return Disposable;
+        });
+
+        var summary = await Agent(t, client).RunAsync();
+        t.Db.ChangeTracker.Clear();
+
+        Assert.Equal(0, summary.Archived);
+        Assert.Empty(t.Db.ArchivedRecords);
+        Assert.Empty(t.Db.AuditLogs);
+        Assert.Equal(RecordStatus.Classified, t.Db.Records.Single().Status);
     }
 }

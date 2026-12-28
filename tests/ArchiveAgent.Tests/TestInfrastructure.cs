@@ -19,16 +19,30 @@ public sealed class TestDb : IDisposable
     {
         _conn = new SqliteConnection("DataSource=:memory:");
         _conn.Open();
-        var options = new DbContextOptionsBuilder<ArchiveDbContext>().UseSqlite(_conn).Options;
-        Db = new ArchiveDbContext(options);
+        Db = NewContext();
         Db.Database.EnsureCreated();
     }
+
+    /// <summary>A second context on the same database, standing in for another process.</summary>
+    public ArchiveDbContext NewContext() =>
+        new(new DbContextOptionsBuilder<ArchiveDbContext>().UseSqlite(_conn).Options);
 
     public void Dispose()
     {
         Db.Dispose();
         _conn.Dispose();
     }
+}
+
+/// <summary>A fake Claude client whose reply is computed per call (1-based), so tests can fail or interfere mid-run.</summary>
+public sealed class ScriptedClaudeClient : IClaudeClient
+{
+    private readonly Func<int, string> _reply;
+    public int Calls { get; private set; }
+    public ScriptedClaudeClient(Func<int, string> reply) => _reply = reply;
+
+    public Task<ClaudeResponse> CompleteAsync(string system, string userMessage, CancellationToken ct = default)
+        => Task.FromResult(new ClaudeResponse(_reply(++Calls), InputTokens: 10, OutputTokens: 5));
 }
 
 /// <summary>A fake Claude client that returns a canned JSON response — no network, no cost.</summary>

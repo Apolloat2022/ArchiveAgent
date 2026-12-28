@@ -71,6 +71,18 @@ it is host-agnostic and could run from a worker service, a console app, or an Az
 
 ---
 
+Inside `Core`:
+
+| Folder | Contents |
+|---|---|
+| `Domain/` | Entities and enums |
+| `Data/` | `ArchiveDbContext`, `DbSeeder`, `RecordArchiver` |
+| `Ai/` | `ClaudeClient` (HTTP), `ClassificationService` (prompt and validation) |
+| `Agents/` | `ArchiveAgentService` (loop), `RetentionRules` (decisions and gate), `PiiScreen` (pattern scan used by the gate) |
+| `Legacy/` | The original stored procedure and migration notes |
+
+---
+
 ## 3. Domain model
 
 Four entities (in `Core/Domain`), persisted via EF Core. Enums are stored as **strings** (via
@@ -90,7 +102,9 @@ Pending ──classify──▶ Classified ──(Keep)
    │
    ├──(Archive + verify pass)──▶ Archived
    │
-   └──(low conf / rule veto)───▶ NeedsReview ──▶ ReviewItem (human)
+   ├──(low conf / rule veto)───▶ NeedsReview ──▶ ReviewItem (human)
+   │
+   └──(API call failed)────────▶ stays Pending, retried by the next run
 ```
 
 Enums: `RecordStatus`, `DataCategory`, `RetentionClass`, `AgentAction`.
@@ -120,15 +134,23 @@ Enums: `RecordStatus`, `DataCategory`, `RetentionClass`, `AgentAction`.
 2. **Classify** — `ClassificationService` sends the record to Claude with a strict JSON contract and
    parses `{ category, retentionClass, confidence, reason }`. Bad JSON → one re-prompt → then a
    low-confidence `Unknown` fallback (which forces review rather than a guess).
-3. **Decide** — `RetentionRules.Decide`: below the confidence floor (0.75) or `Unknown` → **Review**;
+3. **Decide** — `RetentionRules.Decide`: below the confidence floor (0.75), or an `Unknown` category or
+   retention class → **Review**;
    short-lived classes (`Disposable`/`OneYear`) → **Archive**; otherwise → **Keep**.
 4. **Verify** — `RetentionRules.VerifyArchive`: **PII is never auto-archived**; nothing under the minimum
-   retention age (365 days) is archived. This gate is deterministic and independent of the model.
+   retention age (365 days) is archived; Financial needs at least `SevenYear`; and `PiiScreen` must find
+   no email, phone number, SSN or card number in the title or content. The scan does not use the
+   model's label, so it catches those identifiers when the model misses them.
 5. **Act / Escalate** — a verified archive moves the row to `ArchivedRecord` and flips status to
-   `Archived` **inside a transaction**; a vetoed or low-confidence record becomes a `ReviewItem`.
-6. **Log** — every outcome writes an `AuditLog` with the reason, confidence, and token usage.
+   `Archived`; a vetoed or low-confidence record becomes a `ReviewItem`.
+6. **Log** — every outcome writes an `AuditLog` with the reason (including the rule that blocked it),
+   confidence, and token usage.
 
-Returns a `RunSummary { Processed, Archived, Kept, Review, TokensUsed }`.
+Steps 5 and 6 for one record are saved by a single `SaveChanges`, which is one transaction. If the
+API call fails, the record stays `Pending` with a `Failed` audit row and the batch continues; three
+failures in a row stop it.
+
+Returns a `RunSummary { Processed, Archived, Kept, Review, Failed, TokensUsed }`.
 
 ---
 
@@ -137,13 +159,17 @@ Returns a `RunSummary { Processed, Archived, Kept, Review, TokensUsed }`.
 ### `ArchiveDbContext` (EF Core)
 - `DbSet`s for the four entities; `OnModelCreating` configures indexes (`Status`, `CreatedUtc`,
   `OriginalRecordId`, `Resolved`), max lengths, and **enum→string** conversions.
+- `Record.Status` is a **concurrency token**: if two runs pick up the same record, the second save
+  fails and is rolled back.
 - Provider-agnostic: SQL Server in the app, SQLite in tests — same model, same code paths.
 
 ### `ClaudeClient` (`IClaudeClient`)
 - A **typed `HttpClient`** (registered via `AddHttpClient<IClaudeClient, ClaudeClient>()`), so connection
   pooling and lifetime are managed by `IHttpClientFactory`.
-- Calls the Anthropic **Messages API** with `x-api-key` + `anthropic-version` headers, `temperature = 0`.
-- **Polly** retry policy: exponential backoff on HTTP 429 and 5xx.
+- Calls the Anthropic **Messages API** with `x-api-key` + `anthropic-version` headers. It sends an
+  `effort` level and no `temperature`, which current models reject.
+- **Polly** retry policy: exponential backoff on HTTP 429, 5xx and connection failures.
+- Reads only text blocks. A refusal or a truncated reply gives empty text, which leads to review.
 - Returns `ClaudeResponse(Text, InputTokens, OutputTokens)` for cost tracking.
 
 ### `ClassificationService`
@@ -158,12 +184,13 @@ Returns a `RunSummary { Processed, Archived, Kept, Review, TokensUsed }`.
 - `VerifyArchive(...)` is the **safety gate** that must pass before any archive commits.
 
 ### `ArchiveAgentService` (the loop)
-- Orchestrates the pipeline; archives via a **`BeginTransactionAsync` … Commit`** so the insert +
-  status flip are atomic.
+- Orchestrates the pipeline; one `SaveChanges` per record keeps the archive copy, status change and
+  audit row atomic.
 - Fully `async`/`CancellationToken`-threaded.
 
 ### `RecordArchiver` (the stored-proc → EF migration)
-- A faithful, **set-based** EF Core reimplementation of the legacy `sp_ArchiveOldRecords`:
+- A **set-based** EF Core reimplementation of the legacy `sp_ArchiveOldRecords`, stricter in one way:
+  it skips unclassified records and records waiting for review.
   - projects matching rows and bulk-inserts into `ArchivedRecord`,
   - flips status with **`ExecuteUpdateAsync`** (EF Core 7+) — no row-by-row loop, no entities tracked,
   - wrapped in a transaction.
@@ -179,10 +206,12 @@ LLMs are non-deterministic; production data operations cannot be. ArchiveAgent i
 |---|---|
 | Model returns malformed output | Strict JSON contract + validation + re-prompt + `Unknown` fallback → review |
 | Model is wrong but confident | **Deterministic verification gate** vetoes unsafe actions regardless of the model |
-| Sensitive data mishandled | Hard rule: PII never auto-archived; min-age floor |
+| Sensitive data mishandled | PII label blocks archiving; pattern scan catches common identifiers the model missed; min-age floor. **Names and addresses are not scanned for.** |
+| Instructions hidden in a record | The prompt tells the model to ignore them, and the gate applies whatever it answers |
+| Two runs at once | `Status` concurrency token; the later save is rolled back |
 | Model low confidence | Confidence floor (0.75) routes to human review |
 | Action not auditable | Every decision writes an `AuditLog` (reason, confidence, tokens) |
-| Partial failure mid-archive | Per-record transaction; archive is a reversible *move*, not a delete |
+| Failure mid-batch | One transaction per record, audit row included; failed records stay Pending; archive is a reversible *move*, not a delete |
 
 The mental model: **Claude is an advisor inside a deterministic state machine, never the actor of record.**
 
@@ -238,7 +267,8 @@ A .NET reviewer should know what's intentionally simplified:
   the archive moves.
 - **`ExecuteUpdate` + tracking:** it bypasses the change tracker, so callers must re-read (or
   `ChangeTracker.Clear()`) to observe updated state — documented in `RecordArchiverTests`.
-- **API:** no authN/Z, no rate limiting — it's a demo host, not a public surface.
+- **API:** no authN/Z, no rate limiting — it's a demo host, not a public surface. Review items
+  can be listed but not resolved.
 - **Cost/eval dashboards:** tokens are logged but not yet aggregated/alerted.
 
 ---

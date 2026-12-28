@@ -20,7 +20,8 @@ public class ArchiveDbContext : DbContext
             e.HasIndex(x => x.CreatedUtc);
             e.Property(x => x.ExternalId).HasMaxLength(100);
             e.Property(x => x.Type).HasMaxLength(100);
-            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20);
+            // Concurrency token: overlapping pipeline runs cannot both act on the same Pending record.
+            e.Property(x => x.Status).HasConversion<string>().HasMaxLength(20).IsConcurrencyToken();
             e.Property(x => x.Category).HasConversion<string>().HasMaxLength(20);
             e.Property(x => x.RetentionClass).HasConversion<string>().HasMaxLength(20);
         });

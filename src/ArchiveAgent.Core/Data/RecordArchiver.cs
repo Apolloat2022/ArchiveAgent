@@ -14,7 +14,11 @@ public class RecordArchiver
 
     public RecordArchiver(ArchiveDbContext db) => _db = db;
 
-    /// <summary>Archive all records older than the cutoff that are not already archived and not PII.</summary>
+    /// <summary>
+    /// Archive all records older than the cutoff that are not already archived and not PII.
+    /// Deliberately stricter than the proc: rows that were never classified (Unknown) or are waiting for a
+    /// human (NeedsReview) are skipped, because either may hold PII nobody has identified yet.
+    /// </summary>
     /// <returns>Number of records archived.</returns>
     public async Task<int> ArchiveOldRecordsAsync(DateTime cutoffUtc, CancellationToken ct = default)
     {
@@ -24,6 +28,8 @@ public class RecordArchiver
         var toArchive = await _db.Records
             .Where(r => r.CreatedUtc < cutoffUtc
                      && r.Status != RecordStatus.Archived
+                     && r.Status != RecordStatus.NeedsReview
+                     && r.Category != DataCategory.Unknown
                      && r.Category != DataCategory.PII)
             .Select(r => new ArchivedRecord
             {
@@ -46,8 +52,14 @@ public class RecordArchiver
         var updated = await _db.Records
             .Where(r => r.CreatedUtc < cutoffUtc
                      && r.Status != RecordStatus.Archived
+                     && r.Status != RecordStatus.NeedsReview
+                     && r.Category != DataCategory.Unknown
                      && r.Category != DataCategory.PII)
             .ExecuteUpdateAsync(s => s.SetProperty(r => r.Status, RecordStatus.Archived), ct);
+
+        if (updated != toArchive.Count)
+            throw new InvalidOperationException(
+                $"Records changed during archiving ({toArchive.Count} read, {updated} updated); rolled back.");
 
         await _db.SaveChangesAsync(ct); // persists the archive inserts
         await tx.CommitAsync(ct);
