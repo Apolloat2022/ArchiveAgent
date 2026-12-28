@@ -34,7 +34,7 @@ app.UseSwaggerUI();
 
 // Run one batch of the agent loop.
 app.MapPost("/pipeline/run", async (ArchiveAgentService agent, int? batchSize, CancellationToken ct) =>
-    Results.Ok(await agent.RunAsync(batchSize ?? 25, ct)));
+    Results.Ok(await agent.RunAsync(Math.Clamp(batchSize ?? 25, 1, 200), ct)));
 
 app.MapGet("/records", async (ArchiveDbContext db, RecordStatus? status) =>
     await db.Records

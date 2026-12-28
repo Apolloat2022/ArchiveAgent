@@ -39,6 +39,22 @@ public class RecordArchiverTests
     }
 
     [Fact]
+    public async Task SkipsUnclassifiedAndAwaitingReview()
+    {
+        using var t = new TestDb();
+        var old = DateTime.UtcNow.AddDays(-800);
+        t.Db.Records.AddRange(
+            new Record { ExternalId = "unclassified", Type = "Note", CreatedUtc = old }, // Pending, Category Unknown
+            new Record { ExternalId = "in-review", Type = "Note", Category = DataCategory.Operational, CreatedUtc = old, Status = RecordStatus.NeedsReview });
+        t.Db.SaveChanges();
+
+        var updated = await new RecordArchiver(t.Db).ArchiveOldRecordsAsync(DateTime.UtcNow.AddDays(-365));
+
+        Assert.Equal(0, updated);
+        Assert.Empty(t.Db.ArchivedRecords);
+    }
+
+    [Fact]
     public async Task RunningTwice_IsIdempotent()
     {
         using var t = new TestDb();

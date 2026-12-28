@@ -23,7 +23,8 @@ For each record it:
    **retention class**, returned as strict JSON.
 2. **Decides** an action with deterministic rules — Keep, Archive, or Review.
 3. **Verifies** before acting — a hard gate that vetoes anything unsafe (PII is never auto-archived,
-   nothing under a minimum age is archived), regardless of what the model said.
+   nothing under a minimum age is archived), regardless of what the model said. The gate also scans the
+   record itself for emails, phone numbers, SSNs and card numbers, in case the model missed them.
 4. **Acts** — moves the record to the archive via a transactional EF Core operation.
 5. **Logs** every decision (reason, confidence, token cost) and escalates anything low-confidence to a
    human review queue.
@@ -59,10 +60,11 @@ ArchiveAgent.sln
 │       ├── Domain/              Record, ArchivedRecord, AuditLog, ReviewItem, enums
 │       ├── Data/                ArchiveDbContext, DbSeeder, RecordArchiver (proc → EF)
 │       ├── Ai/                  ClaudeClient (HttpClient + Polly) + ClassificationService
-│       ├── Agents/              RetentionRules (guardrails) + ArchiveAgentService (the loop)
+│       ├── Agents/              ArchiveAgentService (the loop), RetentionRules (guardrails), PiiScreen (PII scan)
 │       └── Legacy/              sp_ArchiveOldRecords.sql + MIGRATION.md
 ├── tests/ArchiveAgent.Tests/    xUnit (SQLite in-memory + fake Claude client)
-└── docs/ARCHITECTURE.md
+├── docs/ARCHITECTURE.md
+└── CHANGELOG.md
 ```
 
 ## Getting started
@@ -84,7 +86,7 @@ The database is auto-created and seeded with sample data on first run. Open the 
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /pipeline/run` | Run one batch through the agent loop |
+| `POST /pipeline/run` | Run one batch through the agent loop (`?batchSize=`, 1-200, default 25) |
 | `GET /records?status=Pending` | List records by status |
 | `GET /archive` | View archived records |
 | `GET /audit` | Every decision + token usage |
@@ -99,11 +101,19 @@ dotnet test
 The suite runs **offline** — no API key, no network — using SQLite in-memory (real transactions and
 `ExecuteUpdate`) and a fake Claude client:
 
-- **`RetentionRulesTests`** — the deterministic guardrails (PII blocked, under-age blocked, confidence floor).
+- **`RetentionRulesTests`** — the deterministic guardrails (PII blocked even when
+  mislabelled, short-lived Financial blocked, under-age blocked, confidence floor).
 - **`ArchiveAgentServiceTests`** — the full agent loop, including the verification gate blocking PII,
-  low-confidence, and under-age records.
+  low-confidence, and under-age records, plus API failures mid-batch and overlapping runs.
 - **`RecordArchiverTests`** — the stored-procedure → EF parity test (archives old non-PII rows, leaves PII
   and recent rows untouched, idempotent on re-run).
+
+## Known limits
+
+- The PII scan matches patterns. It does not detect names or postal addresses; for those the system
+  relies on the model's label.
+- The API has no authentication, so do not expose it publicly.
+- Review items can be listed but not resolved through the API.
 
 ## Roadmap
 
@@ -115,8 +125,9 @@ The suite runs **offline** — no API key, no network — using SQLite in-memory
 
 ## Notes
 
-- Default model is `claude-sonnet-4-6`; a cheaper model (e.g. `claude-haiku-4-5`) works well for
-  classification — set it in `appsettings.json` → `Claude:Model`.
+- Default model is `claude-sonnet-5-6` at low effort. To use a cheaper one, such as `claude-haiku-5-5`,
+  set `Claude:Model` in `appsettings.json`. Clear `Claude:Effort` for models that do not support it,
+  such as `claude-haiku-4-5`.
 - The API key is read from user-secrets and is never committed (`.gitignore` excludes secrets).
 
 ## License
